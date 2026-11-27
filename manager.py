@@ -22,13 +22,13 @@ Developed with Cursor Composer 2.5 and hardware-tested.
 from __future__ import annotations
 
 import json
+import math
 import re
 import time
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
-from threading import Lock
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Tuple
 from zoneinfo import ZoneInfo
@@ -83,11 +83,14 @@ SIDEBAR_LAYOUT = {
     "time_colon_tracking": 0,  # extra px after each clock colon
     "weather_icon_y": 23,
     "weather_temp_y": 25,
+    "weather_wind_gap": 1,         # px between arrow and speed number
+    "weather_wind_arrow_box": 5,   # wedge arrow sprite width (px)
+    "weather_wind_y_offset": -2,   # nudge arrow + speed up vs icon center
     "weather_icon_size": 12,
     "forecast_labels_y": 36,   # hour labels
-    "forecast_icons_y": 45,    # icon above temp in each column
-    "forecast_temps_y": 56,    # +2px gap below forecast icons (sun rays)
-    "forecast_icon_size": 8,
+    "forecast_icons_y": 43,    # 12px Dhole icons (8px downscale is unusable)
+    "forecast_temps_y": 56,
+    "forecast_icon_size": 12,
     "forecast_col_gutter": 0,  # px gap between time columns
     "forecast_temp_offset_x": 2,  # nudge temps right to align under hour labels
 }
@@ -123,7 +126,7 @@ STORM_CODES = {95, 96, 99}
 FORECAST_ANCHOR_HOURS = (6, 13, 20)
 FORECAST_SLOT_COUNT = 3
 FORECAST_COL_GUTTER = 3
-WEATHER_CACHE_VERSION = 3
+WEATHER_CACHE_VERSION = 4
 CONFIG_RELOAD_INTERVAL_S = 30
 VVO_TRIP_TIMEOUT_S = 5
 VVO_TRIP_WORKERS = 4
@@ -321,10 +324,14 @@ class DresdenDeparturesPlugin(BasePlugin):
         self._vvo_stop_id: Optional[str] = None
         self._vvo_stop_query: Optional[str] = None
         self._config_reload_at: float = 0.0
-        self._update_lock = Lock()
 
         fonts_dir = _ledmatrix_fonts_dir(plugin_manager)
         self._font_body = self._load_bdf(fonts_dir / "5x7.bdf", 8)
+        thumb = fonts_dir / "tom-thumb.bdf"
+        if thumb.is_file():
+            self._font_wind = BdfFont(thumb, 4)
+        else:
+            self._font_wind = self._load_bdf(fonts_dir / "4x6.bdf", 6)
         self._font_station = self._load_bdf(fonts_dir / "6x13.bdf", 13)
         self._font_header = self._load_bdf(fonts_dir / "6x13B.bdf", 13)
 
@@ -421,14 +428,6 @@ class DresdenDeparturesPlugin(BasePlugin):
 
     def update(self) -> None:
         """Refresh departure and weather data from VVO / Open-Meteo."""
-        if not self._update_lock.acquire(blocking=False):
-            return
-        try:
-            self._update_impl()
-        finally:
-            self._update_lock.release()
-
-    def _update_impl(self) -> None:
         self._sync_config()
         if not self.stop_query:
             self.logger.warning("stop_id not configured")
@@ -499,7 +498,10 @@ class DresdenDeparturesPlugin(BasePlugin):
         self._sync_config()
         now = datetime.now(self.timezone)
         forecast_slots = self._hourly_forecast_slots(self._weather.get("hourly") or {}, now)
-        weather_sig = f"{self._weather.get('temp')}|{forecast_slots}"
+        weather_sig = (
+            f"{self._weather.get('temp')}|{self._weather.get('wind_speed')}|"
+            f"{self._weather.get('wind_direction')}|{forecast_slots}"
+        )
         render_key = (
             f"{now:%Y%m%d%H%M%S}|{self._departure_sig(now)}|{weather_sig}|"
             f"{self._station_name}|{self.stop_query}|{self.show_station_header}"
@@ -658,15 +660,7 @@ class DresdenDeparturesPlugin(BasePlugin):
             colon_tracking=lay.get("time_colon_tracking", 0),
         )
 
-        icon = self._code_to_icon(int(self._weather.get("weather_code") or 0))
-        temp = self._weather.get("temp")
-        temp_str = f"{round(temp)}°" if temp is not None else "--°"
-        icon_size = lay["weather_icon_size"]
-        temp_w = self._font_body.text_width(temp_str)
-        block_w = icon_size + 2 + temp_w
-        icon_x = cx + max(0, (inner_w - block_w) // 2)
-        self._draw_weather_icon(draw, icon_x, lay["weather_icon_y"], icon_size, icon)
-        self._font_body.draw(draw, temp_str, icon_x + icon_size + 2, lay["weather_temp_y"], COLOR_ORANGE)
+        self._draw_current_weather(draw, cx, inner_w, lay)
 
         if forecast_slots:
             self._draw_hourly_forecast(draw, cx, inner_w, lay, forecast_slots)
@@ -745,6 +739,110 @@ class DresdenDeparturesPlugin(BasePlugin):
         except (TypeError, ValueError):
             return "--°"
 
+    def _parse_wind(self, speed: Any, direction: Any) -> Tuple[Optional[int], Optional[float]]:
+        spd_i: Optional[int] = None
+        dir_f: Optional[float] = None
+        try:
+            if speed is not None:
+                spd_i = max(0, min(99, int(round(float(speed)))))
+        except (TypeError, ValueError):
+            pass
+        try:
+            if direction is not None:
+                dir_f = float(direction) % 360
+        except (TypeError, ValueError):
+            pass
+        return spd_i, dir_f
+
+    _WIND_WEDGE_UP: Tuple[Tuple[int, int], ...] = (
+        (0, -2),
+        (-1, -1), (1, -1),
+        (-2, 0), (-1, 0), (0, 0), (1, 0), (2, 0),
+    )
+
+    @staticmethod
+    def _wind_blow_sector(from_deg: float) -> int:
+        blow = (float(from_deg) + 180) % 360
+        return int((blow + 22.5) // 45) % 8
+
+    @classmethod
+    def _rotate_wind_pixel(cls, dx: int, dy: int, sector: int) -> Tuple[int, int]:
+        if sector == 0:
+            return dx, dy
+        rad = math.radians(sector * 45)
+        return (
+            round(dx * math.cos(rad) - dy * math.sin(rad)),
+            round(dx * math.sin(rad) + dy * math.cos(rad)),
+        )
+
+    def _draw_wind_arrow(
+        self,
+        draw: ImageDraw.ImageDraw,
+        cx: int,
+        cy: int,
+        from_deg: float,
+    ) -> None:
+        """Wedge arrow (downwind). ``from_deg`` = wind FROM (meteorological)."""
+        sector = self._wind_blow_sector(from_deg)
+        for dx, dy in self._WIND_WEDGE_UP:
+            rdx, rdy = self._rotate_wind_pixel(dx, dy, sector)
+            draw.point((cx + rdx, cy + rdy), fill=COLOR_ORANGE)
+
+    def _draw_current_weather(
+        self,
+        draw: ImageDraw.ImageDraw,
+        x0: int,
+        width: int,
+        lay: Dict[str, Any],
+    ) -> None:
+        icon = self._code_to_icon(int(self._weather.get("weather_code") or 0))
+        temp = self._weather.get("temp")
+        temp_str = f"{round(temp)}°" if temp is not None else "--°"
+        icon_size = lay["weather_icon_size"]
+        icon_y = lay["weather_icon_y"]
+        third = max(1, width // 3)
+        left_x, mid_x, right_x = x0, x0 + third, x0 + 2 * third
+        icon_x = mid_x + max(0, (width - 2 * third - icon_size) // 2)
+        max_temp_w = max(0, third - 1)
+        temp_str = self._truncate(temp_str, max_temp_w, self._font_body)
+        self._draw_weather_icon(draw, icon_x, icon_y, icon_size, icon)
+        temp_w = self._font_body.text_width(temp_str)
+        self._font_body.draw(
+            draw,
+            temp_str,
+            left_x + max(0, (third - temp_w) // 2),
+            lay["weather_temp_y"],
+            COLOR_ORANGE,
+        )
+
+        spd_i, dir_f = self._parse_wind(
+            self._weather.get("wind_speed"),
+            self._weather.get("wind_direction"),
+        )
+        if spd_i is None and dir_f is None:
+            return
+
+        speed_str = str(spd_i) if spd_i is not None else ""
+        gap = lay.get("weather_wind_gap", 1)
+        arrow_w = lay.get("weather_wind_arrow_box", 5)
+        y_off = lay.get("weather_wind_y_offset", -2)
+        speed_w = self._font_wind.text_width(speed_str) if speed_str else 0
+        wind_w = arrow_w + (gap + speed_w if speed_str else 0)
+        right_w = width - 2 * third
+        block_left = right_x + max(0, (right_w - wind_w) // 2)
+        row_cy = icon_y + icon_size // 2 + y_off
+        if dir_f is not None:
+            self._draw_wind_arrow(draw, block_left + arrow_w // 2, row_cy, dir_f)
+        if speed_str:
+            wind_text_y = row_cy - (self._font_wind.line_height + 1) // 2
+            self._font_wind.draw(
+                draw,
+                speed_str,
+                block_left + arrow_w + gap,
+                wind_text_y,
+                COLOR_ORANGE,
+            )
+
     def _draw_hourly_forecast(
         self,
         draw: ImageDraw.ImageDraw,
@@ -806,6 +904,52 @@ class DresdenDeparturesPlugin(BasePlugin):
         else:
             self._icon_cloud(draw, x, y, size)
 
+    @staticmethod
+    def _icon_stroke_pixels(s: int, painter) -> frozenset[tuple[int, int]]:
+        """1px stroke pixels for icon geometry drawn in a local s×s cell (origin 0,0)."""
+        mask = Image.new("L", (s, s), 0)
+        painter(ImageDraw.Draw(mask), s)
+        return frozenset(
+            (i, j) for j in range(s) for i in range(s) if mask.getpixel((i, j)) > 0
+        )
+
+    @staticmethod
+    def _paint_cloud_strokes(draw: ImageDraw.ImageDraw, s: int) -> None:
+        draw.ellipse([s // 8, s // 3, s // 2, s * 2 // 3], outline=255)
+        draw.ellipse([s // 3, s // 5, s * 7 // 8, s * 2 // 3], outline=255)
+
+    @staticmethod
+    def _paint_cloud_silhouette(draw: ImageDraw.ImageDraw, s: int) -> None:
+        """Filled cloud bumps — occlusion mask so sun/rays sit behind the cloud mass."""
+        draw.ellipse([s // 8, s // 3, s // 2, s * 2 // 3], fill=255)
+        draw.ellipse([s // 3, s // 5, s * 7 // 8, s * 2 // 3], fill=255)
+
+    @staticmethod
+    def _paint_sun_peek_strokes(draw: ImageDraw.ImageDraw, s: int) -> None:
+        cx_s, cy_s = s // 4, s // 4
+        r = max(2, s // 4)
+        ray_end = max(r + 2, s // 3)
+        for dx, dy in ((0, -1), (-1, 0)):
+            draw.line(
+                [
+                    (cx_s + dx * (r + 1), cy_s + dy * (r + 1)),
+                    (cx_s + dx * ray_end, cy_s + dy * ray_end),
+                ],
+                fill=255,
+                width=1,
+            )
+        draw.ellipse([cx_s - r, cy_s - r, cx_s + r, cy_s + r], outline=255)
+
+    def _blit_icon_pixels(
+        self,
+        draw: ImageDraw.ImageDraw,
+        x: int,
+        y: int,
+        pixels: frozenset[tuple[int, int]],
+    ) -> None:
+        for i, j in pixels:
+            draw.point((x + i, y + j), fill=COLOR_ORANGE)
+
     def _icon_sun(self, draw: ImageDraw.ImageDraw, x: int, y: int, s: int) -> None:
         cx, cy = x + s // 2, y + s // 2
         r = max(2, s // 4)
@@ -819,58 +963,15 @@ class DresdenDeparturesPlugin(BasePlugin):
         draw.ellipse([cx - r, cy - r, cx + r, cy + r], outline=COLOR_ORANGE)
 
     def _icon_partly_cloudy(self, draw: ImageDraw.ImageDraw, x: int, y: int, s: int) -> None:
-        """Partly cloudy — forecast slots reuse the main-panel cloud icon."""
-        if s <= 9:
-            self._icon_cloud(draw, x, y, s)
-            return
-        cx, cy = x + max(2, s // 4), y + s // 3
-        r = max(2, s // 4)
-        draw.ellipse([cx - r, cy - r, cx + r, cy + r], outline=COLOR_ORANGE)
-        draw.line([(cx, cy), (cx - r, cy - r - 1)], fill=COLOR_ORANGE, width=1)
-        draw.line([(cx, cy), (cx - r - 1, cy)], fill=COLOR_ORANGE, width=1)
-        draw.ellipse([x + s // 3, y + s // 3, x + s * 3 // 4, y + s * 2 // 3], outline=COLOR_ORANGE)
-        draw.ellipse([x + s // 2, y + s // 4, x + s - 1, y + s * 2 // 3], outline=COLOR_ORANGE)
+        sun = self._icon_stroke_pixels(s, self._paint_sun_peek_strokes)
+        cloud = self._icon_stroke_pixels(s, self._paint_cloud_strokes)
+        behind_cloud = self._icon_stroke_pixels(s, self._paint_cloud_silhouette)
+        self._blit_icon_pixels(draw, x, y, sun - behind_cloud)
+        self._blit_icon_pixels(draw, x, y, cloud)
 
     def _icon_cloud(self, draw: ImageDraw.ImageDraw, x: int, y: int, s: int) -> None:
-        """Two overlapping circle outlines — centered in forecast slots, classic layout at 12px+."""
-        if s <= 9:
-            cx, cy = x + s // 2, y + s // 2
-            r = max(2, s // 4)
-            draw.ellipse([cx - r - 1, cy - 1, cx, cy + r], outline=COLOR_ORANGE)
-            draw.ellipse([cx - 1, cy - r, cx + r + 1, cy + r], outline=COLOR_ORANGE)
-            return
-        draw.ellipse([x + s // 8, y + s // 3, x + s // 2, y + s * 2 // 3], outline=COLOR_ORANGE)
-        draw.ellipse([x + s // 3, y + s // 5, x + s * 7 // 8, y + s * 2 // 3], outline=COLOR_ORANGE)
-
-    def _plot_icon_pixels(
-        self,
-        draw: ImageDraw.ImageDraw,
-        x: int,
-        y: int,
-        s: int,
-        w: int,
-        h: int,
-        pixels: Tuple[Tuple[int, int], ...],
-    ) -> None:
-        """Draw a fixed pixel sprite centered inside an s×s box."""
-        ox = x + max(0, (s - w) // 2)
-        oy = y + max(0, (s - h) // 2)
-        for px, py in pixels:
-            draw.point((ox + px, oy + py), fill=COLOR_ORANGE)
-
-    def _icon_rain_small(self, draw: ImageDraw.ImageDraw, x: int, y: int, s: int, drops: int = 2) -> None:
-        """Rain — cloud sprite + vertical drop dots (no diagonal streaks at 8px)."""
-        self._plot_icon_pixels(draw, x, y, s, 5, 4, (
-            (1, 0), (2, 0), (3, 0),
-            (0, 1), (1, 1), (2, 1), (3, 1), (4, 1),
-            (1, 2), (2, 2), (3, 2),
-            (1, 3), (4, 3),
-        ) if drops <= 2 else (
-            (1, 0), (2, 0), (3, 0),
-            (0, 1), (1, 1), (2, 1), (3, 1), (4, 1),
-            (1, 2), (2, 2), (3, 2),
-            (0, 3), (2, 3), (4, 3),
-        ))
+        cloud = self._icon_stroke_pixels(s, self._paint_cloud_strokes)
+        self._blit_icon_pixels(draw, x, y, cloud)
 
     def _draw_rain_streaks(
         self,
@@ -890,44 +991,37 @@ class DresdenDeparturesPlugin(BasePlugin):
             draw.line([(sx, top), (sx - max(1, s // 8), bottom)], fill=COLOR_ORANGE, width=1)
 
     def _icon_drizzle(self, draw: ImageDraw.ImageDraw, x: int, y: int, s: int) -> None:
-        """Drizzle (51–55): cloud + two short streaks."""
-        if s <= 9:
-            self._icon_rain_small(draw, x, y, s, drops=2)
-            return
         self._icon_cloud(draw, x, y, s)
         self._draw_rain_streaks(draw, x, y, s, count=2, streak_len=max(1, s // 5))
 
     def _icon_rain_light(self, draw: ImageDraw.ImageDraw, x: int, y: int, s: int) -> None:
-        """Light rain (61, 63, 80, 81): cloud + two streaks."""
-        if s <= 9:
-            self._icon_rain_small(draw, x, y, s, drops=2)
-            return
         self._icon_cloud(draw, x, y, s)
         self._draw_rain_streaks(draw, x, y, s, count=2, streak_len=max(2, s // 3))
 
     def _icon_rain_heavy(self, draw: ImageDraw.ImageDraw, x: int, y: int, s: int) -> None:
-        """Heavy rain (65, 82): cloud + four streaks."""
-        if s <= 9:
-            self._icon_rain_small(draw, x, y, s, drops=4)
-            return
         self._icon_cloud(draw, x, y, s)
         self._draw_rain_streaks(draw, x, y, s, count=4, streak_len=max(2, s // 3))
 
+    def _cloud_bottom_y(self, y: int, s: int) -> int:
+        return y + s * 2 // 3
+
+    def _draw_snow_flake_at(self, draw: ImageDraw.ImageDraw, cx: int, cy: int, s: int) -> None:
+        arm = max(1, s // 8)
+        draw.point((cx, cy), fill=COLOR_ORANGE)
+        # No upward arm — keeps a visible gap under the cloud in 12px icons.
+        for dx, dy in ((0, arm), (-arm, 0), (arm, 0)):
+            draw.point((cx + dx, cy + dy), fill=COLOR_ORANGE)
+
+    def _draw_snow_flakes(self, draw: ImageDraw.ImageDraw, x: int, y: int, s: int) -> None:
+        gap = max(2, s // 6)
+        flake_cy = self._cloud_bottom_y(y, s) + gap
+        margin = max(2, s // 4)
+        for flake_cx in (x + margin, x + s - 1 - margin):
+            self._draw_snow_flake_at(draw, flake_cx, flake_cy, s)
+
     def _icon_snow(self, draw: ImageDraw.ImageDraw, x: int, y: int, s: int) -> None:
-        if s <= 9:
-            self._plot_icon_pixels(draw, x, y, s, 5, 4, (
-                (1, 0), (2, 0), (3, 0),
-                (0, 1), (1, 1), (2, 1), (3, 1), (4, 1),
-                (1, 2), (2, 2), (3, 2),
-                (1, 3), (2, 3), (3, 3),
-            ))
-            return
         self._icon_cloud(draw, x, y, s)
-        cx = x + s // 2
-        base = y + s - 2
-        draw.point((cx, base), fill=COLOR_ORANGE)
-        draw.point((cx - 1, base + 1), fill=COLOR_ORANGE)
-        draw.point((cx + 1, base + 1), fill=COLOR_ORANGE)
+        self._draw_snow_flakes(draw, x, y, s)
 
     def _icon_ice(self, draw: ImageDraw.ImageDraw, x: int, y: int, s: int) -> None:
         self._icon_rain_light(draw, x, y, s)
@@ -939,7 +1033,7 @@ class DresdenDeparturesPlugin(BasePlugin):
             draw.line([(x + 1, yy), (x + s - 2, yy)], fill=COLOR_ORANGE, width=1)
 
     def _icon_storm(self, draw: ImageDraw.ImageDraw, x: int, y: int, s: int) -> None:
-        self._icon_cloud(draw, x, y, max(8, s - 1))
+        self._icon_cloud(draw, x, y, s)
         draw.line([(x + s * 2 // 3, y + s // 2), (x + s // 2, y + s - 1)], fill=COLOR_ORANGE, width=1)
         draw.line([(x + s // 2, y + s - 1), (x + s * 3 // 4, y + s * 2 // 3)], fill=COLOR_ORANGE, width=1)
 
@@ -1127,7 +1221,11 @@ class DresdenDeparturesPlugin(BasePlugin):
             if len(results) >= self.max_departures:
                 break
 
-        self._attach_route_stops(results, list(data.get("Departures") or []), stop_id)
+        if self._destination_aliases:
+            self._attach_route_stops(results, list(data.get("Departures") or []), stop_id)
+        else:
+            for row in results:
+                row.pop("_trip_id", None)
         return station_name, results, stop_lat, stop_lon
 
     # --- Open-Meteo API ---
@@ -1136,8 +1234,9 @@ class DresdenDeparturesPlugin(BasePlugin):
         tz = urllib.parse.quote(str(self.timezone))
         url = (
             f"{OPEN_METEO_URL}?latitude={latitude}&longitude={longitude}"
-            f"&current=temperature_2m,weather_code"
+            f"&current=temperature_2m,weather_code,wind_speed_10m,wind_direction_10m"
             f"&hourly=temperature_2m,weather_code"
+            f"&windspeed_unit=kmh"
             f"&past_hours=12&forecast_hours=48"
             f"&timezone={tz}"
         )
@@ -1147,6 +1246,8 @@ class DresdenDeparturesPlugin(BasePlugin):
         return {
             "temp": current.get("temperature_2m"),
             "weather_code": current.get("weather_code"),
+            "wind_speed": current.get("wind_speed_10m"),
+            "wind_direction": current.get("wind_direction_10m"),
             "hourly": {
                 "time": hourly.get("time") or [],
                 "weather_code": hourly.get("weather_code") or [],
